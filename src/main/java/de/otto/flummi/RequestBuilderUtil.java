@@ -1,6 +1,5 @@
 package de.otto.flummi;
 
-import de.otto.flummi.response.HttpServerErrorException;
 import org.asynchttpclient.Response;
 
 public class RequestBuilderUtil {
@@ -22,8 +21,13 @@ public class RequestBuilderUtil {
         return urlBuilder.toString();
     }
 
+    /**
+     * @deprecated Use HttpServerErrorException.fromResponse(response) instead
+     * This method is kept for backward compatibility only
+     */
+    @Deprecated
     public static HttpServerErrorException toHttpServerErrorException(Response response) {
-        return new HttpServerErrorException(response.getStatusCode(), response.getStatusText() , new String(response.getResponseBodyAsBytes()));
+        return HttpServerErrorException.fromResponse(response);
     }
 
     public static String buildUrl(String indexName, String type, String operationOrId) {

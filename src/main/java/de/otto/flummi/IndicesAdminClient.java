@@ -1,11 +1,12 @@
 package de.otto.flummi;
 
-
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import de.otto.flummi.request.*;
 import de.otto.flummi.util.HttpClientWrapper;
+import de.otto.flummi.util.HttpResponseValidator;
 import org.asynchttpclient.Response;
 
 import java.util.List;
@@ -17,15 +18,19 @@ import java.util.stream.Stream;
 import static de.otto.flummi.request.GsonHelper.object;
 import static de.otto.flummi.request.RequestConstants.APPL_JSON;
 import static de.otto.flummi.request.RequestConstants.CONTENT_TYPE;
+import static de.otto.flummi.util.HttpConstants.HTTP_OK;
+import static de.otto.flummi.util.HttpConstants.HTTP_REDIRECT_THRESHOLD;
 import static java.util.stream.Collectors.toList;
 
 public class IndicesAdminClient {
 
     private HttpClientWrapper httpClient;
     private Gson gson = new Gson();
+    private HttpResponseValidator responseValidator;
 
     public IndicesAdminClient(HttpClientWrapper httpClient) {
         this.httpClient = httpClient;
+        this.responseValidator = new HttpResponseValidator(gson);
     }
 
     public CreateIndexRequestBuilder prepareCreate(String indexName) {
@@ -55,18 +60,13 @@ public class IndicesAdminClient {
     public UpdateIndexSettingsRequestBuilder prepareUpdateSettings(String indexName) {
         return new UpdateIndexSettingsRequestBuilder(httpClient, indexName);
     }
+
     public JsonObject getIndexSettings() {
         try {
-
             Response response = httpClient.prepareGet("/_all/_settings")
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .execute().get();
-            if (response.getStatusCode() != 200) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
-            }
-            String jsonString = null;
-            jsonString = response.getResponseBody();
-            return gson.fromJson(jsonString, JsonObject.class);
+            return responseValidator.validateAndParseResponse(response);
         } catch (InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         }
@@ -77,12 +77,7 @@ public class IndicesAdminClient {
             Response response = httpClient.prepareGet("/" + indexName + "/_mapping")
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .execute().get();
-            if (response.getStatusCode() != 200) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
-            }
-            String jsonString = null;
-            jsonString = response.getResponseBody();
-            return gson.fromJson(jsonString, JsonObject.class);
+            return responseValidator.validateAndParseResponse(response);
         } catch (InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         }
@@ -93,11 +88,7 @@ public class IndicesAdminClient {
             Response response = httpClient.prepareGet("/_all")
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .execute().get();
-            if (response.getStatusCode() != 200) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
-            }
-            String jsonString = response.getResponseBody();
-            JsonObject responseObject = gson.fromJson(jsonString, JsonObject.class);
+            JsonObject responseObject = responseValidator.validateAndParseResponse(response);
 
             return responseObject.entrySet().stream()
                     .map(Map.Entry::getKey)
@@ -112,22 +103,34 @@ public class IndicesAdminClient {
             Response response = httpClient.prepareGet("/_aliases")
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .execute().get();
-            if (response.getStatusCode() != 200) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
-            }
-            String jsonString = response.getResponseBody();
+            JsonObject allAliases = responseValidator.validateAndParseResponse(response);
 
-            return gson.fromJson(jsonString, JsonObject.class).entrySet().stream()
-                    .filter(e -> (e.getValue() != null
-                            && e.getValue().isJsonObject()
-                            && e.getValue().getAsJsonObject().get("aliases") != null
-                            && e.getValue().getAsJsonObject().get("aliases").isJsonObject()
-                            && e.getValue().getAsJsonObject().get("aliases").getAsJsonObject().has(aliasName)))
-                    .map(e -> e.getKey())
+            return allAliases.entrySet().stream()
+                    .filter(entry -> hasAlias(entry, aliasName))
+                    .map(Map.Entry::getKey)
                     .findFirst();
         } catch (InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Checks if an index entry has the specified alias
+     * @param entry Index entry from Elasticsearch response
+     * @param aliasName Alias name to check
+     * @return true if the entry has the alias
+     */
+    private boolean hasAlias(Map.Entry<String, JsonElement> entry, String aliasName) {
+        JsonElement value = entry.getValue();
+        if (value == null || !value.isJsonObject()) {
+            return false;
+        }
+        JsonObject indexObject = value.getAsJsonObject();
+        JsonElement aliasesElement = indexObject.get("aliases");
+        if (aliasesElement == null || !aliasesElement.isJsonObject()) {
+            return false;
+        }
+        return aliasesElement.getAsJsonObject().has(aliasName);
     }
 
     public void pointAliasToCurrentIndex(String aliasName, String indexName) {
@@ -142,9 +145,11 @@ public class IndicesAdminClient {
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .setBody(gson.toJson(jsonObject))
                     .execute().get();
-            if (response.getStatusCode() >= 300) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
+
+            if (response.getStatusCode() >= HTTP_REDIRECT_THRESHOLD) {
+                throw HttpServerErrorException.fromResponse(response);
             }
+
             JsonObject responseObject = gson.fromJson(response.getResponseBody(), JsonObject.class);
             if (!responseObject.has("acknowledged")) {
                 throw new InvalidElasticsearchResponseException("Response does not contain field 'acknowledged': " + responseObject);
@@ -153,10 +158,7 @@ public class IndicesAdminClient {
                     throw new RuntimeException("Pointing product alias to current index not acknowledged");
                 }
             }
-            return;
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        } catch (ExecutionException e) {
+        } catch (InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         }
     }
@@ -166,22 +168,12 @@ public class IndicesAdminClient {
             Response response = httpClient.prepareGet("/_aliases")
                     .addHeader(CONTENT_TYPE, APPL_JSON)
                     .execute().get();
-            if (response.getStatusCode() != 200) {
-                throw RequestBuilderUtil.toHttpServerErrorException(response);
-            }
-            String jsonString = response.getResponseBody();
-            JsonObject responseObject = gson.fromJson(jsonString, JsonObject.class);
+            JsonObject allAliases = responseValidator.validateAndParseResponse(response);
 
-            return responseObject.entrySet().stream().filter(e ->
-                    (e.getValue() != null
-                            && e.getValue().isJsonObject()
-                            && e.getValue().getAsJsonObject().get("aliases") != null
-                            && e.getValue().getAsJsonObject().get("aliases").isJsonObject()
-                            && e.getValue().getAsJsonObject().get("aliases").getAsJsonObject().has(aliasName)))
+            return allAliases.entrySet().stream()
+                    .filter(entry -> hasAlias(entry, aliasName))
                     .count() > 0;
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        } catch (ExecutionException e) {
+        } catch (InterruptedException | ExecutionException e) {
             throw new RuntimeException(e);
         }
     }
